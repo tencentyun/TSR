@@ -39,3 +39,4 @@ bin/
 /.workbuddy/
 /.codebuddy/
 /tmp/
+/gradle/gradle-daemon-jvm.properties
