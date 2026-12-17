@@ -6,6 +6,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -18,17 +19,20 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import com.tencent.mps.srplayer.R;
 import com.tencent.mps.srplayer.common.Fullscreen;
+import com.tencent.mps.srplayer.common.AspectFit;
 import com.tencent.mps.srplayer.common.PassTimingMeter;
 import com.tencent.mps.srplayer.common.video.ColorSpaceUtil;
 import com.tencent.mps.srplayer.common.video.VideoProbe;
 import com.tencent.mps.srplayer.common.video.VideoSource;
 import com.tencent.mps.tie.api.TieBufferEnhancer.EnhancerType;
+import com.tencent.mps.tie.api.TieSdk;
 import com.tencent.mps.tie.api.TieSurface;
 import com.tencent.mps.tie.api.TieTextureEnhancer;
-import com.tencent.mps.tie.api.TieTextureEnhancer.Path;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * <b>TieSurface 全自动增强管线 Demo</b>：演示 {@link TieSurface} 组件的使用方式。
@@ -62,8 +66,15 @@ public class TieSurfaceActivity extends AppCompatActivity {
     private int mVideoWidth, mVideoHeight;
     private int mViewWidth, mViewHeight;
     private boolean mPlaying = false;
+    /** 切后台前是否正在播放，用于 onResume 恢复播放。 */
+    private boolean mWasPlayingBeforePause = false;
 
-    /** 当前增强能力档位（NPU/SHADER/NONE），由 InitCallback 回调设置，用于状态展示。 */
+    /** 视频探测与 {@link TieSurface} 构造所在的后台单线程执行器：构造会阻塞等待内部 GL 资源，不能放主线程。 */
+    private final ExecutorService mPipelineExecutor = Executors.newSingleThreadExecutor();
+    /** 管线代次：surface 重建或 Activity 销毁时递增，用于丢弃过期的后台创建结果。 */
+    private int mPipelineGeneration = 0;
+
+    /** 当前初始化结果，由 InitCallback 回调设置；诊断路径仅用于状态展示。 */
     private volatile TieTextureEnhancer.InitResult mInitResult;
 
     /** 渲染性能仪表（fps + SDK 耗时，GL 线程写、UI 线程读）。 */
@@ -148,8 +159,8 @@ public class TieSurfaceActivity extends AppCompatActivity {
         // 按意图设置开关文案：处理意图用"增强"、超分意图用"超分"
         mToggleEnhance.setTextOn(mEnhancerType != EnhancerType.IE_Y ? "超分 开" : "增强 开");
         mToggleEnhance.setTextOff(mEnhancerType != EnhancerType.IE_Y ? "超分 关" : "增强 关");
-        // ToggleButton 文案需要在 set/Off 后重新刷一次显示文本
-        mToggleEnhance.setChecked(false);
+        // ToggleButton 文案需要在 set/Off 后重新刷一次显示文本；初值与 SDK 默认一致（增强默认开启）
+        mToggleEnhance.setChecked(true);
         mToggleEnhance.setOnCheckedChangeListener((btn, isChecked) -> {
             if (mEnhanceSurface != null) {
                 mEnhanceSurface.setEnhanceEnabled(isChecked);
@@ -185,19 +196,73 @@ public class TieSurfaceActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        mWasPlayingBeforePause = mPlaying;
+        // 暂停 MediaPlayer，避免退到后台后仍在解码、出声
+        if (mPlaying && mMediaPlayer != null) {
+            mMediaPlayer.pause();
+            mPlaying = false;
+        }
+        if (mBtnPlayPause != null) {
+            mBtnPlayPause.setImageResource(android.R.drawable.ic_media_play);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 若 SurfaceView 已重建，startPlay() 会重新创建播放器并自动起播，这里只处理未重建的情况
+        if (mWasPlayingBeforePause && mMediaPlayer != null && !mPlaying) {
+            mMediaPlayer.start();
+            mPlaying = true;
+            if (mBtnPlayPause != null) {
+                mBtnPlayPause.setImageResource(android.R.drawable.ic_media_pause);
+            }
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         Log.d(TAG, "onDestroy");
+        teardownPipeline();
+        // 后台创建任务若仍在执行，其结果会因代次不匹配被丢弃并释放，不会泄漏
+        mPipelineExecutor.shutdown();
+    }
+
+    /**
+     * 释放当前播放管线并复位状态。{@code surfaceCreated} 再次触发（前后台切换、窗口变化导致
+     * SurfaceView 重建而 Activity 仍在）与 {@code onDestroy} 共用本方法：TieSurface 内部持有
+     * GL 线程 / EGL / 增强器，MediaPlayer 持有解码器，重复创建而不释放会同时泄漏两者，
+     * 旧实例的 {@code InitResult} 也会继续驱动开关与状态栏。
+     */
+    private void teardownPipeline() {
+        mPipelineGeneration++;
         mUiHandler.removeCallbacks(mStatusTick);
+        mInitResult = null;
+        mPlaying = false;
+        if (mToggleEnhance != null) {
+            // 复位到 SDK 默认状态（增强默认开启），新一轮管线按此初值接入
+            mToggleEnhance.setChecked(true);
+            mToggleEnhance.setEnabled(false);
+        }
         if (mMediaPlayer != null) {
             try {
+                mMediaPlayer.setOnVideoSizeChangedListener(null);
+                mMediaPlayer.setOnPreparedListener(null);
+                mMediaPlayer.setOnErrorListener(null);
                 mMediaPlayer.stop();
             } catch (IllegalStateException ignore) {
+                // 未 prepare 完成时 stop() 会抛异常，直接进入 release
             }
             mMediaPlayer.release();
             mMediaPlayer = null;
         }
         if (mEnhanceSurface != null) {
+            // 先摘掉回调再 release：避免旧实例的延迟回调覆盖新一轮管线状态
+            mEnhanceSurface.setInitCallback(null);
+            mEnhanceSurface.setOnFrameListener(null);
             mEnhanceSurface.release();
             mEnhanceSurface = null;
         }
@@ -208,7 +273,28 @@ public class TieSurfaceActivity extends AppCompatActivity {
     // ============================================================
 
     private void startPlay(SurfaceHolder holder) {
-        // 0) 探测视频颜色空间（用 MediaExtractor 轻量读出 color range/standard，不创建 codec）
+        // surface 可能被重建而 Activity 仍在：先释放上一轮管线，再建新实例
+        teardownPipeline();
+        final int generation = ++mPipelineGeneration;
+        final Surface outputSurface = holder.getSurface();
+        mPipelineExecutor.execute(() -> {
+            // 后台线程完成两步耗时操作：MediaExtractor 探测（I/O）与 TieSurface 构造
+            // （构造会同步等待内部 GL 线程创建 EGL/OES/SurfaceTexture/inputSurface），都不放主线程。
+            TieTextureEnhancer.ColorStandard colorStd = probeColorStandard();
+            final TieSurface surface = new TieSurface(getApplicationContext(), mEnhancerType, colorStd);
+            runOnUiThread(() -> {
+                if (generation != mPipelineGeneration || isDestroyed()) {
+                    // 等待期间 surface 已重建或 Activity 已销毁：直接释放，不接入旧管线
+                    surface.release();
+                    return;
+                }
+                setupPipelineOnMain(surface, outputSurface);
+            });
+        });
+    }
+
+    /** 后台线程：用 MediaExtractor 轻量探测颜色空间（不创建 codec），读不到时回退 BT601_LIMITED。 */
+    private TieTextureEnhancer.ColorStandard probeColorStandard() {
         TieTextureEnhancer.ColorStandard colorStd = TieTextureEnhancer.ColorStandard.BT601_LIMITED;
         int probeW = 0, probeH = 0;
         try {
@@ -222,17 +308,32 @@ public class TieSurfaceActivity extends AppCompatActivity {
             Log.w(TAG, "probe video color info failed, fallback to BT601_LIMITED", e);
         }
         Log.i(TAG, "video " + probeW + "x" + probeH + " colorStd=" + colorStd);
+        return colorStd;
+    }
 
-        // 1) 创建 EnhanceSurface（构造时同步在内部 GL 线程创建 EGL/OES/SurfaceTexture/inputSurface）
-        mEnhanceSurface = new TieSurface(getApplicationContext(), mEnhancerType, colorStd);
-        mEnhanceSurface.setInitCallback(result -> {
+    /** 主线程：把后台创建好的 {@link TieSurface} 接上输出 Surface 与 MediaPlayer。 */
+    private void setupPipelineOnMain(TieSurface surface, Surface outputSurface) {
+        mEnhanceSurface = surface;
+        surface.setInitCallback(result -> {
+            // InitResult 只属于产生它的实例：管线重建后旧实例的回调必须丢弃
+            if (mEnhanceSurface != surface) {
+                return;
+            }
             mInitResult = result;
+            String initLog = "api=TieSurface.init stage=init code=" + result.code
+                    + " useNpu=" + result.useNpu
+                    + " feedbackCode=" + result.feedbackCode
+                    + " sdkVersion=" + TieSdk.getInstance().getSdkVersion()
+                    + " msg=" + result.msg;
             if (canEnhance()) {
+                Log.i(TAG, initLog);
                 mToggleEnhance.setEnabled(true);
             } else {
+                Log.w(TAG, initLog);
                 Toast.makeText(TieSurfaceActivity.this,
-                        "当前分辨率 " + mVideoWidth + "x" + mVideoHeight + " 不支持 "
-                                + (mEnhancerType != EnhancerType.IE_Y ? "超分" : "增强") + " (" + pathText(result.path) + ")",
+                        "增强不可用：" + initFailureText(result.code)
+                                + " (code=" + result.code + ", feedbackCode=" + result.feedbackCode
+                                + ", path=" + pathText() + ")",
                         Toast.LENGTH_LONG).show();
                 mToggleEnhance.setChecked(false);
                 mToggleEnhance.setEnabled(false);
@@ -243,7 +344,10 @@ public class TieSurfaceActivity extends AppCompatActivity {
             refreshStatusText();
         });
         // 帧处理回调（GL 线程）：记录帧 + SDK 耗时 + 路径，节流刷新 tvStatus1
-        mEnhanceSurface.setOnFrameListener(processMs -> {
+        surface.setOnFrameListener(processMs -> {
+            if (mEnhanceSurface != surface) {
+                return;
+            }
             mTimingMeter.recordFrame();
             if (processMs > 0) {
                 mTimingMeter.recordMs(processMs);
@@ -255,12 +359,12 @@ public class TieSurfaceActivity extends AppCompatActivity {
                 });
             }
         });
-        mEnhanceSurface.setEnhanceEnabled(mToggleEnhance.isChecked());
+        surface.setEnhanceEnabled(mToggleEnhance.isChecked());
 
-        // 2) 设置 output Surface
-        mEnhanceSurface.setOutputSurface(holder.getSurface());
+        // 3) 设置 output Surface
+        surface.setOutputSurface(outputSurface);
 
-        // 3) 创建并启动 MediaPlayer：把它的输出 Surface 设为 EnhanceSurface 的 inputSurface
+        // 4) 创建并启动 MediaPlayer：把它的输出 Surface 设为 EnhanceSurface 的 inputSurface
         mMediaPlayer = new MediaPlayer();
         try {
             if (mVideoSource != null && mVideoSource.isLocalUri()) {
@@ -268,10 +372,14 @@ public class TieSurfaceActivity extends AppCompatActivity {
             } else {
                 mMediaPlayer.setDataSource(mVideoSource.filePath);
             }
-            mMediaPlayer.setSurface(mEnhanceSurface.getInputSurface());
+            mMediaPlayer.setSurface(surface.getInputSurface());
             mMediaPlayer.setLooping(true);
             mMediaPlayer.setOnVideoSizeChangedListener((mp, w, h) -> {
                 Log.i(TAG, "OnVideoSizeChanged " + w + "x" + h);
+                if (mVideoWidth != w || mVideoHeight != h) {
+                    // 新尺寸必须等待对应实例重新 init，不能沿用旧结果和旧倍率
+                    mInitResult = null;
+                }
                 mVideoWidth = w;
                 mVideoHeight = h;
                 adjustSurfaceViewSize(w, h);
@@ -313,38 +421,14 @@ public class TieSurfaceActivity extends AppCompatActivity {
      * 按视频纵横比把 SurfaceView 缩到合适大小。横屏时 layout_gravity=start 贴左，竖屏时居中。
      */
     private void adjustSurfaceViewSize(int videoWidth, int videoHeight) {
-        int viewWidth = mSurfaceView.getWidth();
-        int viewHeight = mSurfaceView.getHeight();
-        if (viewWidth == 0 || viewHeight == 0 || videoWidth == 0 || videoHeight == 0) {
-            Log.w(TAG, "adjustSurfaceViewSize() invalid sizes view=" + viewWidth + "x" + viewHeight
-                    + " video=" + videoWidth + "x" + videoHeight);
-            return;
-        }
-        float videoRatio = (float) videoWidth / videoHeight;
-        float viewRatio = (float) viewWidth / viewHeight;
-        if (viewRatio > videoRatio) {
-            mSurfaceView.getLayoutParams().width = (int) (viewHeight * videoRatio);
-            mSurfaceView.getLayoutParams().height = viewHeight;
-        } else {
-            mSurfaceView.getLayoutParams().width = viewWidth;
-            mSurfaceView.getLayoutParams().height = (int) (viewWidth / videoRatio);
-        }
-        mSurfaceView.requestLayout();
+        AspectFit.layoutToView(mSurfaceView, videoWidth, videoHeight);
     }
 
-    /** 把能力档位 Path 翻译成状态栏上的简短人类可读文案。 */
-    private static String pathText(Path path) {
-        if (path == null) return "init中";
-        switch (path) {
-            case NPU:
-                return "NPU ready";
-            case SHADER:
-                return "GPU ready";
-            case NONE:
-                return "init失败";
-            default:
-                return "init中";
-        }
+    /** 把 init 首选路径翻译成状态栏上的简短人类可读文案。 */
+    private String pathText() {
+        if (mInitResult == null) return "init中";
+        if (!canEnhance()) return "init失败";
+        return mInitResult.useNpu ? "NPU ready" : "GPU ready";
     }
 
     /** 刷新 tvStatus2（静态信息）。 */
@@ -366,43 +450,50 @@ public class TieSurfaceActivity extends AppCompatActivity {
         if (!canEnhance() && mInitResult != null) {
             return String.format(Locale.getDefault(),
                     "TieSurface[%s] | video=%dx%d | view=%dx%d | %s",
-                    typeLabel, mVideoWidth, mVideoHeight, mViewWidth, mViewHeight,
-                    pathText(mInitResult.path));
+                    typeLabel, mVideoWidth, mVideoHeight, mViewWidth, mViewHeight, pathText());
         }
         return String.format(Locale.getDefault(),
                 "TieSurface[%s] | video=%dx%d | view=%dx%d | engine=%s | enhance=%s",
                 typeLabel, mVideoWidth, mVideoHeight, mViewWidth, mViewHeight,
-                pathText(getEnhancePath()), mToggleEnhance.isChecked() ? "ON" : "OFF");
+                pathText(), mToggleEnhance.isChecked() ? "ON" : "OFF");
     }
 
-    /** tvStatus1：动态性能指标（fps + SDK 耗时 + 能力档位，四舍五入到整数）。 */
+    /** tvStatus1：动态性能指标（fps + SDK 耗时 + init 首选路径，四舍五入到整数）。 */
     private String buildPerfText() {
-        long fps = mTimingMeter.getFpsRounded();
-        long avg = mTimingMeter.getAvgMsRounded();
-        String fpsStr = fps < 0 ? "—" : String.valueOf(fps);
-        String timing = avg < 0 ? "—" : avg + "ms";
-        Path path = getEnhancePath();
-        String pathStr = path == null ? "—" : path.name();
-        return "fps=" + fpsStr + " | 耗时=" + timing + " | 路径=" + pathStr;
+        String pathStr = mInitResult == null ? "—"
+                : canEnhance() ? (mInitResult.useNpu ? "NPU" : "SHADER") : "NONE";
+        return mTimingMeter.formatPerfText(pathStr);
     }
 
     // ============================================================
     // InitResult 派生辅助方法
     // ============================================================
 
-    /** 当前是否可增强（InitResult 已设置且路径非 NONE）。 */
+    /** 当前是否可增强，只由 CODE_OK 决定；useNpu 不参与业务门控。 */
     private boolean canEnhance() {
-        return mInitResult != null && mInitResult.path != Path.NONE;
+        return mInitResult != null && mInitResult.code == TieTextureEnhancer.InitResult.CODE_OK;
     }
 
-    /** 获取当前增强路径，未初始化返回 null。 */
-    private Path getEnhancePath() {
-        return mInitResult != null ? mInitResult.path : null;
+    /**
+     * 把 {@code InitResult.code} 翻译成失败原因。只有 {@code CODE_UNSUPPORTED_SIZE} 才是分辨率不支持，
+     * 其余失败（无增强能力 / 初始化失败）不能提示成"分辨率不支持"，否则会误导排查方向。
+     */
+    private static String initFailureText(int code) {
+        switch (code) {
+            case TieTextureEnhancer.InitResult.CODE_UNSUPPORTED_SIZE:
+                return "当前分辨率不支持";
+            case TieTextureEnhancer.InitResult.CODE_NO_ENHANCEMENT:
+                return "NPU 与 SHADER 均不可用";
+            case TieTextureEnhancer.InitResult.CODE_INIT_FAILED:
+                return "初始化失败";
+            default:
+                return "初始化未成功";
+        }
     }
 
-    /** 获取当前增强倍率（outputWidth / videoWidth），不可用时返回 0。 */
+    /** 获取当前增强倍率（outputWidth / videoWidth），尺寸无效时返回 0，不依赖诊断路径。 */
     private float getUpscale() {
-        if (mInitResult == null || mInitResult.path == Path.NONE) return 0;
+        if (mInitResult == null) return 0;
         if (mVideoWidth <= 0 || mInitResult.outputWidth <= 0) return 0;
         return mInitResult.outputWidth * 1.0f / mVideoWidth;
     }

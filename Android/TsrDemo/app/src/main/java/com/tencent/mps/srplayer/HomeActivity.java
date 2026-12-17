@@ -18,8 +18,13 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 
 import com.tencent.mps.tie.api.TieBufferEnhancer.EnhancerType;
+import com.tencent.mps.tie.api.TieSdk;
+import com.tencent.mps.tie.api.TieSdk.LicenseStatus;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import com.tencent.mps.srplayer.demo.bytebuffer.ByteBufferActivity;
 import com.tencent.mps.srplayer.demo.bytebuffer.ByteBufferBaseActivity;
@@ -76,6 +81,18 @@ public class HomeActivity extends AppCompatActivity {
 
     private TextView mTvCurrentVideo;
 
+    /** 首页底部的 SDK 版本与鉴权状态展示。 */
+    private TextView mTvSdkInfo;
+
+    /** 内置视频的后台拷贝线程：assets 视频共约 18MB，不能放在主线程阻塞首屏。 */
+    private final ExecutorService mAssetCopyExecutor = Executors.newSingleThreadExecutor();
+
+    /** 内置视频是否已全部拷贝完成；未完成前禁止进入内置视频 Demo。 */
+    private volatile boolean mBuiltinVideosReady = false;
+
+    /** 内置视频拷贝是否失败；失败后再次点击入口会重试拷贝，避免卡在"准备中"。 */
+    private volatile boolean mBuiltinCopyFailed = false;
+
     /** SAF 视频选择器，返回的 Uri 赋给 {@link #mLocalVideoUri}。 */
     private final ActivityResultLauncher<String[]> mPickVideoLauncher = registerForActivityResult(
             new ActivityResultContracts.OpenDocument(), this::onLocalVideoPicked);
@@ -93,12 +110,16 @@ public class HomeActivity extends AppCompatActivity {
             mSelectedVideoFileName = mVideoAssets[0];
         }
 
-        // 统一拷贝所有 demo mp4 到应用外部存储（拷贝器内部幂等：已存在则跳过）
-        for (String assetName : mVideoAssets) {
-            AssetsFileCopier.copyAssetToExternalFilesDir(this, "video/" + assetName);
-        }
+        // 后台拷贝所有 demo mp4 到应用外部存储（拷贝器内部幂等：已存在且长度一致则跳过）。
+        // 拷贝完成前由 ensureVideoSourceReady() 拦住内置视频入口，避免子 Activity 读到半截文件。
+        copyBuiltinVideosAsync();
         setupVideoSpinner();
         setupLocalVideoPicker();
+
+        mTvSdkInfo = findViewById(R.id.tv_sdk_info);
+        refreshSdkInfoText();
+        // 鉴权结果可能晚于首页创建，注册监听以便状态变化时刷新展示。
+        TieSdkHelper.getInstance().setStatusListener(status -> refreshSdkInfoText());
 
         findViewById(R.id.base_activity).setOnClickListener(
                 v -> launchIfSdkReady(ByteBufferBaseActivity.class));
@@ -117,12 +138,6 @@ public class HomeActivity extends AppCompatActivity {
                 v -> launchEnhanceSurface(EnhancerType.IE_Y));
         findViewById(R.id.tsr_surface_activity).setOnClickListener(
                 v -> launchEnhanceSurface(EnhancerType.SR_Y));
-
-        // Release 构建仅保留核心客户示例入口；调试/实验入口只在 Debug 构建展示。
-        if (!BuildConfig.DEBUG) {
-            findViewById(R.id.section_oes_container).setVisibility(View.GONE);
-            findViewById(R.id.section_surface_container).setVisibility(View.GONE);
-        }
     }
 
     /** 扫描 assets/video 目录下所有 .mp4 文件，填充 {@link #mVideoAssets}。 */
@@ -139,12 +154,70 @@ public class HomeActivity extends AppCompatActivity {
                     mp4List.add(name);
                 }
             }
+            // AssetManager.list() 不保证顺序，排序后 Spinner 顺序与默认选中项才稳定可复现。
+            java.util.Collections.sort(mp4List);
             mVideoAssets = mp4List.toArray(new String[0]);
             Log.i(TAG, "scanVideoAssets: 找到 " + mVideoAssets.length + " 个 mp4 文件");
         } catch (IOException e) {
             Log.e(TAG, "scanVideoAssets: 扫描 assets 目录失败", e);
             mVideoAssets = new String[0];
         }
+    }
+
+    /** 后台拷贝内置演示视频，全部完成后置位 {@link #mBuiltinVideosReady}。 */
+    private void copyBuiltinVideosAsync() {
+        final String[] assets = mVideoAssets.clone();
+        if (assets.length == 0) {
+            mBuiltinVideosReady = true;
+            return;
+        }
+        mAssetCopyExecutor.execute(() -> {
+            boolean allCopied = true;
+            for (String assetName : assets) {
+                File copied = AssetsFileCopier.copyAssetToExternalFilesDir(
+                        getApplicationContext(), "video/" + assetName);
+                if (copied == null) {
+                    allCopied = false;
+                    Log.e(TAG, "copy builtin video failed: " + assetName);
+                }
+            }
+            mBuiltinVideosReady = allCopied;
+            mBuiltinCopyFailed = !allCopied;
+            Log.i(TAG, "builtin videos ready=" + allCopied);
+        });
+    }
+
+    /** 刷新首页底部的 SDK 版本与鉴权状态。 */
+    private void refreshSdkInfoText() {
+        if (mTvSdkInfo == null) {
+            return;
+        }
+        mTvSdkInfo.setText(buildSdkInfoText());
+    }
+
+    private String buildSdkInfoText() {
+        LicenseStatus status = TieSdkHelper.getInstance().getLicenseStatus();
+        String statusText = status == null ? "鉴权中…" : describeLicenseStatus(status);
+        return "SDK：" + TieSdk.getInstance().getSdkVersion() + "\n鉴权：" + statusText;
+    }
+
+    /** 把鉴权状态翻译成带枚举名与数值码的文案，便于演示与问题反馈时直接定位。 */
+    private static String describeLicenseStatus(LicenseStatus status) {
+        return status.name() + "(" + status.getCode() + ") " + status;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 鉴权回调可能发生在首页不可见期间，回到前台时按当前状态重新渲染。
+        refreshSdkInfoText();
+    }
+
+    @Override
+    protected void onDestroy() {
+        TieSdkHelper.getInstance().setStatusListener(null);
+        mAssetCopyExecutor.shutdown();
+        super.onDestroy();
     }
 
     /** 初始化视频选择 Spinner，默认选中第一个视频文件。 */
@@ -257,8 +330,11 @@ public class HomeActivity extends AppCompatActivity {
     }
 
     /**
-     * 校验当前视频来源。本地 URI 不可读时提示并返回 false，阻止 Demo 启动。
-     * 内置视频不在本函数里检查文件是否存在（子 Activity 会从 getExternalFilesDir(null)/video/ 拼路径后自检）。
+     * 校验当前视频来源，阻止在视频不可用时启动 Demo：
+     * <ul>
+     *     <li>本地 URI 不可读 → 提示并回退到内置视频；</li>
+     *     <li>内置视频尚未拷贝完成或文件缺失 → 提示稍候重试。</li>
+     * </ul>
      */
     private boolean ensureVideoSourceReady() {
         if (mLocalVideoUri != null && !isUriReadable(mLocalVideoUri)) {
@@ -268,6 +344,22 @@ public class HomeActivity extends AppCompatActivity {
             mLocalVideoDisplayName = "";
             refreshCurrentVideoText();
             return false;
+        }
+        if (mLocalVideoUri == null) {
+            if (!mBuiltinVideosReady) {
+                if (mBuiltinCopyFailed) {
+                    Toast.makeText(this, "内置视频拷贝失败，正在重试…", Toast.LENGTH_LONG).show();
+                    copyBuiltinVideosAsync();
+                } else {
+                    Toast.makeText(this, "内置视频准备中，请稍候重试", Toast.LENGTH_SHORT).show();
+                }
+                return false;
+            }
+            File file = new File(getExternalFilesDir(null), "video/" + mSelectedVideoFileName);
+            if (!file.exists()) {
+                Toast.makeText(this, "内置视频不存在：" + mSelectedVideoFileName, Toast.LENGTH_LONG).show();
+                return false;
+            }
         }
         return true;
     }
@@ -320,7 +412,10 @@ public class HomeActivity extends AppCompatActivity {
             return;
         }
         if (!state) {
-            Toast.makeText(this, "TsrSdk 初始化失败，请检查 APP_ID / AUTH_ID 配置", Toast.LENGTH_LONG).show();
+            LicenseStatus status = TieSdkHelper.getInstance().getLicenseStatus();
+            String detail = status == null ? "未收到鉴权结果" : describeLicenseStatus(status);
+            Toast.makeText(this, "TsrSdk 鉴权未通过：" + detail
+                    + "，请检查 APP_ID / AUTH_ID 配置", Toast.LENGTH_LONG).show();
             return;
         }
         if (!ensureVideoSourceReady()) {

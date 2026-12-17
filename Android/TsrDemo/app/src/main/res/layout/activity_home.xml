@@ -69,10 +69,10 @@
                 android:layout_marginTop="8dp" />
 
         <!-- ============================================================
-                分组二：ByteBuffer 路径演示
+                分组二：Surface 封装演示
         ============================================================ -->
         <LinearLayout
-                android:id="@+id/section_bytebuffer_container"
+                android:id="@+id/section_surface_container"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
@@ -81,7 +81,7 @@
             <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="▎ByteBuffer 演示"
+                    android:text="▎Surface 演示"
                     android:textSize="15sp"
                     android:textColor="#333333"
                     android:textStyle="bold"
@@ -95,16 +95,7 @@
                     android:layout_marginTop="8dp">
 
                 <Button
-                        android:id="@+id/base_activity"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="普通播放"
-                        android:textAllCaps="false"
-                        android:visibility="gone"
-                        android:layout_marginEnd="8dp" />
-
-                <Button
-                        android:id="@+id/profile_activity"
+                        android:id="@+id/tie_surface_activity"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="增强"
@@ -112,7 +103,7 @@
                         android:layout_marginEnd="8dp" />
 
                 <Button
-                        android:id="@+id/sr_activity"
+                        android:id="@+id/tsr_surface_activity"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="超分"
@@ -173,10 +164,10 @@
         </LinearLayout>
 
         <!-- ============================================================
-                分组四：Surface 封装演示
+                分组四：ByteBuffer 路径演示
         ============================================================ -->
         <LinearLayout
-                android:id="@+id/section_surface_container"
+                android:id="@+id/section_bytebuffer_container"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
@@ -185,7 +176,7 @@
             <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="▎Surface 演示"
+                    android:text="▎ByteBuffer 演示"
                     android:textSize="15sp"
                     android:textColor="#333333"
                     android:textStyle="bold"
@@ -199,7 +190,16 @@
                     android:layout_marginTop="8dp">
 
                 <Button
-                        android:id="@+id/tie_surface_activity"
+                        android:id="@+id/base_activity"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="普通播放"
+                        android:textAllCaps="false"
+                        android:visibility="gone"
+                        android:layout_marginEnd="8dp" />
+
+                <Button
+                        android:id="@+id/profile_activity"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="增强"
@@ -207,13 +207,27 @@
                         android:layout_marginEnd="8dp" />
 
                 <Button
-                        android:id="@+id/tsr_surface_activity"
+                        android:id="@+id/sr_activity"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="超分"
                         android:textAllCaps="false" />
             </LinearLayout>
         </LinearLayout>
+
+        <!-- ============================================================
+                SDK 版本与鉴权状态：演示与问题反馈时直接可见
+        ============================================================ -->
+        <TextView
+                android:id="@+id/tv_sdk_info"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="SDK：加载中…"
+                android:textSize="12sp"
+                android:textColor="#333333"
+                android:background="#ECEFF1"
+                android:padding="10dp"
+                android:layout_marginTop="16dp" />
 
     </LinearLayout>
 </ScrollView>

@@ -37,6 +37,9 @@ public class ByteBufferActivity extends ByteBufferBaseActivity {
     // 由 InitResult.outputStride 回传，用作上传纹理的 GL_UNPACK_ROW_LENGTH 抠左上角有效区。
     private volatile int mEnhancedYStrideFromInit;
 
+    // init 回传的预估单帧推理耗时（毫秒），仅用于状态栏展示，不参与增强门控。
+    private volatile int mInferMs = 0;
+
     @Override
     protected void onGetVideoSize(int width, int height) {
         super.onGetVideoSize(width, height);
@@ -58,7 +61,6 @@ public class ByteBufferActivity extends ByteBufferBaseActivity {
             InitResult result = mTieBufferEnhancer.init(ByteBufferActivity.this,
                     new Config(EnhancerType.IE_Y, videoW, videoH));
             long initCostMs = SystemClock.elapsedRealtime() - t0;
-            boolean ok = result.code == InitResult.CODE_OK;
             Log.i(TAG, "init result cost=" + initCostMs + "ms"
                     + ", code=" + result.code
                     + ", inferMs=" + result.inferMs
@@ -83,21 +85,18 @@ public class ByteBufferActivity extends ByteBufferBaseActivity {
 
             if (TieSdkHelper.isTieInitReady(result)) {
                 mEnhancedYStrideFromInit = result.outputStride;
+                mInferMs = result.inferMs;
                 mTieInitReady = true;
                 onInitFailed(null); // 清空失败详情，刷新状态栏
                 markToggleReady();
             } else {
-                // init 失败 / 性能不达标：记录详情并刷新状态栏，弹 Toast 辅助
+                // init 失败：记录详情并刷新状态栏，弹 Toast 辅助；预估耗时超标不再禁用增强
                 Log.e(TAG, "init failed: code=" + result.code + ", msg=" + result.msg
-                        + ", video=" + videoW + "x" + videoH);
-                final String failMsg = !ok
-                        ? ("code=" + result.code + " | " + result.msg)
-                        : "性能不达标";
-                onInitFailed(failMsg);
-                final String toastText = !ok ? "初始化失败" : "性能不达标";
+                        + ", inferMs=" + result.inferMs + ", video=" + videoW + "x" + videoH);
+                onInitFailed("code=" + result.code + " | " + result.msg);
                 runOnUiThread(() -> {
                     if (!isFinishing()) {
-                        Toast.makeText(ByteBufferActivity.this, toastText,
+                        Toast.makeText(ByteBufferActivity.this, "初始化失败",
                                 Toast.LENGTH_LONG).show();
                     }
                 });
@@ -129,14 +128,16 @@ public class ByteBufferActivity extends ByteBufferBaseActivity {
             return "ByteBuffer | " + mInitFailMsg;
         }
         return String.format(Locale.getDefault(),
-                "ByteBuffer 增强 | video=%dx%d | view=%dx%d | ready=%s",
+                "ByteBuffer 增强 | video=%dx%d | view=%dx%d | ready=%s | %s",
                 mVideoWidth, mVideoHeight, mViewWidth, mViewHeight,
-                mTieInitReady ? "yes" : (mTieSizeSupported ? "init中" : "不支持该分辨率"));
+                mTieInitReady ? "yes" : (mTieSizeSupported ? "init中" : "不支持该分辨率"),
+                TieSdkHelper.describeInferMs(mInferMs));
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        // release() 必须在后台线程调用
         Threads.getSingleExecutor().submit(mTieBufferEnhancer::release);
     }
 }

@@ -53,6 +53,8 @@ public class ByteBufferBaseActivity extends AppCompatActivity implements GLSurfa
     private ImageButton btnPlayPause;
     protected TextView mTvStatus1, mTvStatus2;
     private PlaybackState currentState = PlaybackState.IDLE;
+    /** 切后台前是否正在播放，用于 onResume 恢复播放。 */
+    private boolean mWasPlayingBeforePause = false;
     // ... 解码器和 NV12 渲染器
     private Decode2Yuv mDecoder;
     /** 基类自带的 1x 渲染器。子类如需替换，请通过 {@link #initRenderers}/{@link #renderFrame} 等钩子接管。 */
@@ -94,7 +96,8 @@ public class ByteBufferBaseActivity extends AppCompatActivity implements GLSurfa
 
     // ---- 通用 ToggleButton 开关相关 ----
     protected ToggleButton mToggleButton;
-    protected volatile boolean mToggleButtonOn = false;
+    // 默认开启，与 SDK 增强默认开启保持一致；不支持时由 markToggleUnsupported() 关闭
+    protected volatile boolean mToggleButtonOn = true;
     // 是否允许把 toggle 设为 enabled；被 markToggleUnsupported() 置 false 后，markToggleReady() 不再启用。
     private boolean mToggleButtonEnable = true;
 
@@ -456,11 +459,7 @@ public class ByteBufferBaseActivity extends AppCompatActivity implements GLSurfa
      * 子类可 override 追加自身性能信息（如路径）。
      */
     protected String buildPerfText() {
-        long fps = mTimingMeter.getFpsRounded();
-        long avg = mTimingMeter.getAvgMsRounded();
-        String fpsStr = fps < 0 ? "—" : String.valueOf(fps);
-        String timing = avg < 0 ? "—" : avg + "ms";
-        return "fps=" + fpsStr + " | 耗时=" + timing;
+        return mTimingMeter.formatPerfText(null);
     }
 
     /**
@@ -528,6 +527,7 @@ public class ByteBufferBaseActivity extends AppCompatActivity implements GLSurfa
     protected void onPause() {
         super.onPause();
         Log.d(TAG, "onPause()");
+        mWasPlayingBeforePause = (currentState == PlaybackState.PLAYING);
         pauseVideo();
         glSurfaceView.onPause();
     }
@@ -537,7 +537,11 @@ public class ByteBufferBaseActivity extends AppCompatActivity implements GLSurfa
         super.onResume();
         Log.d(TAG, "onResume()");
         glSurfaceView.onResume();
-        //playVideo();
+        // EGL context 被回收的设备会重走 onSurfaceCreated() 自动播放；保留 context 的设备不会，
+        // 因此这里按暂停前状态显式续播，避免回前台后一直停在暂停帧。playVideo() 幂等。
+        if (mWasPlayingBeforePause) {
+            playVideo();
+        }
     }
 
     @Override
@@ -731,6 +735,12 @@ public class ByteBufferBaseActivity extends AppCompatActivity implements GLSurfa
      * <p>调用线程：GL 线程。前置条件：mPauseCacheReady == true。</p>
      */
     private void drawPausePreview() {
+        if (mPauseUvBuffer == null) {
+            // 极端情况下（解码器输出 buffer 容量不足以容纳 UV 平面）缓存为空，直接跳过预览渲染，
+            // 避免把 null 缓冲传给渲染器。
+            Log.w(TAG, "drawPausePreview() UV cache unavailable, skip preview render");
+            return;
+        }
         ByteBuffer enhancedY = null;
         try {
             enhancedY = process(mPauseYBuffer, mPauseYStride, mPauseSliceHeight);

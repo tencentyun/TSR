@@ -6,10 +6,6 @@ import android.content.Intent;
 import android.net.Uri;
 import android.text.TextUtils;
 import android.util.Log;
-
-import androidx.annotation.NonNull;
-import androidx.annotation.Nullable;
-
 import com.tencent.mps.srplayer.HomeActivity;
 
 import java.io.File;
@@ -45,23 +41,18 @@ public final class VideoSource {
     private static final String TAG = "VideoSource";
 
     /** 本地相册 URI。当且仅当来源为本地视频时非 null。 */
-    @Nullable
     public final Uri uri;
 
     /** 内置视频文件路径。当且仅当来源为内置视频时非 null。 */
-    @Nullable
     public final String filePath;
 
     /** 内置视频文件名（不含路径）。本地视频时为空。 */
-    @NonNull
     public final String fileName;
 
     /** 用于日志/状态栏/性能记录的可读名称。 */
-    @NonNull
     public final String displayName;
 
-    private VideoSource(@Nullable Uri uri, @Nullable String filePath,
-                        @NonNull String fileName, @NonNull String displayName) {
+    private VideoSource(Uri uri, String filePath, String fileName, String displayName) {
         this.uri = uri;
         this.filePath = filePath;
         this.fileName = fileName;
@@ -69,8 +60,7 @@ public final class VideoSource {
     }
 
     /** 从 Activity 的启动 Intent 解析视频来源。 */
-    @NonNull
-    public static VideoSource from(@NonNull Activity activity) {
+    public static VideoSource from(Activity activity) {
         Intent intent = activity.getIntent();
         String uriStr = intent != null ? intent.getStringExtra(HomeActivity.EXTRA_VIDEO_URI) : null;
         String displayName = intent != null ? intent.getStringExtra(HomeActivity.EXTRA_VIDEO_DISPLAY_NAME) : null;
@@ -107,7 +97,7 @@ public final class VideoSource {
      *     <li>内置文件：检查文件是否存在。</li>
      * </ul>
      */
-    public boolean exists(@NonNull Context ctx) {
+    public boolean exists(Context ctx) {
         if (uri != null) {
             try (InputStream is = ctx.getContentResolver().openInputStream(uri)) {
                 return is != null;

@@ -82,6 +82,20 @@ public class PassTimingMeter {
         return mHasTimingData;
     }
 
+    /**
+     * 组装状态栏性能文案："fps=… | 耗时=…ms"，{@code path} 非空时追加" | 路径=…"。
+     * 尚无样本的指标显示为 "—"。各 Demo 统一走这里，避免同一行文案出现多种写法。
+     *
+     * @param path 处理路径描述（如 NPU / SHADER / NONE）；传 null 表示不展示路径
+     */
+    public String formatPerfText(String path) {
+        long fps = getFpsRounded();
+        long avg = getAvgMsRounded();
+        String text = "fps=" + (fps < 0 ? "—" : String.valueOf(fps))
+                + " | 耗时=" + (avg < 0 ? "—" : avg + "ms");
+        return path == null ? text : text + " | 路径=" + path;
+    }
+
     public boolean hasFpsData() {
         return mHasFpsData;
     }

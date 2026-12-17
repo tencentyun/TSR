@@ -1,6 +1,7 @@
 package com.tencent.mps.srplayer.common;
 
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.os.Environment;
 import android.util.Log;
 import java.io.File;
@@ -43,8 +44,10 @@ public class AssetsFileCopier {
             parentDir.mkdirs();
         }
 
-        // 5. Demo 资源固定不变，目标文件已存在时直接复用，避免重复拷贝。
-        if (targetFile.exists()) {
+        // 5. 目标文件已存在且与 asset 长度一致时直接复用；长度不一致说明 APK 内的演示视频已更新，
+        //    继续复用旧文件会让演示播放过期内容，因此重新拷贝。
+        long assetLength = getAssetLength(context, assetFileName);
+        if (targetFile.exists() && (assetLength <= 0 || targetFile.length() == assetLength)) {
             Log.d(TAG, "File already exists: " + targetFile.getAbsolutePath());
             return targetFile;
         }
@@ -53,7 +56,7 @@ public class AssetsFileCopier {
         try (InputStream is = context.getAssets().open(assetFileName);
                 OutputStream os = new FileOutputStream(targetFile)) {
 
-            byte[] buffer = new byte[1024];
+            byte[] buffer = new byte[64 * 1024];
             int length;
             while ((length = is.read(buffer)) > 0) {
                 os.write(buffer, 0, length);
@@ -69,6 +72,16 @@ public class AssetsFileCopier {
                 targetFile.delete();
             }
             return null;
+        }
+    }
+
+    /** 读取 asset 原始长度；压缩存储的 asset 取不到长度时返回 -1。 */
+    private static long getAssetLength(Context context, String assetFileName) {
+        try (AssetFileDescriptor fd = context.getAssets().openFd(assetFileName)) {
+            return fd.getLength();
+        } catch (IOException e) {
+            Log.d(TAG, "asset length unavailable for " + assetFileName + ": " + e.getMessage());
+            return -1L;
         }
     }
 

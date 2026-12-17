@@ -26,10 +26,13 @@ import com.tencent.mps.srplayer.common.video.ColorSpaceUtil;
 import com.tencent.mps.srplayer.common.video.Decode2Surface;
 import com.tencent.mps.srplayer.common.video.FrameScheduler;
 import com.tencent.mps.srplayer.common.Fullscreen;
+import com.tencent.mps.srplayer.common.AspectFit;
 import com.tencent.mps.srplayer.common.PassTimingMeter;
 import com.tencent.mps.srplayer.common.video.VideoSource;
+import com.tencent.mps.srplayer.common.gl.Nv12Shaders;
 import com.tencent.mps.srplayer.common.gl.OesToRgbaBlit;
 import com.tencent.mps.tie.api.TieBufferEnhancer.EnhancerType;
+import com.tencent.mps.tie.api.TieSdk;
 import com.tencent.mps.tie.api.TieTextureEnhancer;
 import com.tencent.mps.tie.api.TieTextureEnhancer.Config;
 
@@ -53,7 +56,7 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
     private ImageButton mBtnPlayPause;
     private TextView mTvStatus1, mTvStatus2;
     private ToggleButton mToggleEnhance;
-    private volatile boolean mToggleEnhanceOn = false;
+    private volatile boolean mToggleEnhanceOn = true;
     private VideoSource mVideoSource;
 
     private int mViewWidth, mViewHeight, mVideoWidth, mVideoHeight;
@@ -67,9 +70,8 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
     /** 关闭增强时的 OES→RGBA→屏幕直通 blit（不经过 SDK）。 */
     private OesToRgbaBlit mOesBlit;
 
-    private TieTextureEnhancer mTieTextureEnhancer;
-
-    /** SDK 初始化结果（含能力档位与输出尺寸），由 InitCallback 设置，null=未完成。 */
+    private volatile TieTextureEnhancer mTieTextureEnhancer;
+    /** 当前实例的初始化结果（含诊断与输出尺寸）；GL 线程写，null=未完成。 */
     private volatile TieTextureEnhancer.InitResult mInitResult;
 
     /** 渲染性能仪表（fps + SDK 耗时，GL 线程写、UI 线程读）。 */
@@ -77,6 +79,8 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
 
     private FrameScheduler mScheduler;
     private volatile boolean mPlaying = false;
+    /** 切后台前是否正在播放，用于 onResume 恢复播放。 */
+    private boolean mWasPlayingBeforePause = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -120,7 +124,7 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
         mToggleEnhance.setChecked(mToggleEnhanceOn);
         mToggleEnhance.setOnCheckedChangeListener((btn, isChecked) -> {
             mToggleEnhanceOn = isChecked;
-            if (mTieTextureEnhancer != null) mTieTextureEnhancer.setEnabled(isChecked);
+            if (mTieTextureEnhancer != null) mTieTextureEnhancer.setEnhanceEnabled(isChecked);
             if (!isChecked) mTimingMeter.reset();
             Log.i(TAG, "toggleEnhance -> " + isChecked);
             if (!mPlaying) {
@@ -139,6 +143,11 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
         super.onResume();
         Log.d(TAG, "onResume()");
         mGlSurfaceView.onResume();
+        // EGL context 被回收的设备会重走 onSurfaceCreated() 自动播放；保留 context 的设备不会，
+        // 因此按暂停前状态显式续播，避免回前台后一直停在最后一帧。
+        if (mWasPlayingBeforePause) {
+            resumePlayback();
+        }
     }
 
     @Override
@@ -148,6 +157,7 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
         if (mScheduler != null) {
             mScheduler.stop();
         }
+        mWasPlayingBeforePause = mPlaying;
         mPlaying = false;
         if (mBtnPlayPause != null) {
             mBtnPlayPause.setImageResource(android.R.drawable.ic_media_play);
@@ -183,6 +193,11 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
         Log.d(TAG, "onSurfaceCreated()");
         Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
 
+        // GLSurfaceView 可能重建 EGL context：上一轮的增强器、解码器、SurfaceTexture/Surface 与 OES 纹理
+        // 都已失效，必须先释放再重建，否则会泄漏 MediaCodec / BufferQueue 并让旧实例继续被使用。
+        releaseEnhancerOnGl();
+        releaseVideoResourcesOnGl();
+
         Size videoSize;
         VideoProbe.ColorInfo info;
         try {
@@ -204,7 +219,10 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
         mOesBlit = new OesToRgbaBlit();
         mOesBlit.init(mVideoWidth, mVideoHeight);
 
-        // 1) 构造 TieTextureEnhancer（OES 输入 + 上屏直出），引擎异步初始化
+        // 1) 创建调用方持有的 OES 输入纹理
+        mOesTextureId = Nv12Shaders.createOesTexture();
+
+        // 2) 构造 TieTextureEnhancer（OES 输入 + 上屏直出），引擎异步初始化
         //    色彩标准按 codec VUI 探测结果传入，读不到时按分辨率启发式
         TieTextureEnhancer.ColorStandard colorStd = ColorSpaceUtil.detectForSdk(
                 info.colorRange, info.colorStandard, mVideoWidth);
@@ -214,24 +232,38 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
                 GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
                 TieTextureEnhancer.OutputMode.RENDER_TO_SCREEN,
                 colorStd);
-        mTieTextureEnhancer = new TieTextureEnhancer();
-        mOesTextureId = mTieTextureEnhancer.init(this, cfg, result -> {
-            runOnUiThread(() -> {
+        mInitResult = null;
+        final TieTextureEnhancer enhancer = new TieTextureEnhancer();
+        mTieTextureEnhancer = enhancer;
+        // 新实例按当前开关状态生效
+        enhancer.setEnhanceEnabled(mToggleEnhanceOn);
+        enhancer.init(this, cfg, result -> {
+            // 结果与实例创建/释放都在 GL 线程更新，旧实例结果不能覆盖新实例状态
+            mGlSurfaceView.queueEvent(() -> {
+                if (mTieTextureEnhancer != enhancer) return;
                 mInitResult = result;
-                boolean canEnhance = canEnhance();
-                mToggleEnhance.setEnabled(canEnhance);
-                if (!canEnhance) {
-                    Log.w(TAG, "init 失败");
-                } else if (result.path == TieTextureEnhancer.Path.SHADER) {
-                    Log.i(TAG, "使用 SHADER");
-                } else {
-                    Log.i(TAG, "ready: " + result.outputWidth + "x" + result.outputHeight);
-                }
-                refreshStatusText();
+                runOnUiThread(() -> {
+                    if (mTieTextureEnhancer != enhancer) return;
+                    boolean canEnhance = canEnhance();
+                    mToggleEnhance.setEnabled(canEnhance);
+                    String initLog = "api=TieTextureEnhancer.init stage=init code=" + result.code
+                            + " useNpu=" + result.useNpu
+                            + " feedbackCode=" + result.feedbackCode
+                            + " sdkVersion=" + TieSdk.getInstance().getSdkVersion()
+                            + " msg=" + result.msg;
+                    if (!canEnhance) {
+                        Log.w(TAG, initLog);
+                    } else if (!result.useNpu) {
+                        Log.i(TAG, initLog + " path=SHADER");
+                    } else {
+                        Log.i(TAG, initLog + " output=" + result.outputWidth + "x" + result.outputHeight);
+                    }
+                    refreshStatusText();
+                });
             });
         });
 
-        // 2) SurfaceTexture → Surface → 解码器
+        // 3) SurfaceTexture → Surface → 解码器
         mSurfaceTexture = new SurfaceTexture(mOesTextureId);
         mDecoderSurface = new Surface(mSurfaceTexture);
 
@@ -289,11 +321,17 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
         // 按视频纵横比设置居中视口，避免拉伸
         applyCenteredViewport();
 
-        boolean useEnhance = mToggleEnhanceOn && canEnhance() && mTieTextureEnhancer != null;
+        TieTextureEnhancer enhancer = mTieTextureEnhancer;
+        boolean useEnhance = mToggleEnhanceOn && enhancer != null && canEnhance();
         if (useEnhance) {
             // SDK TieTextureEnhancer：OES → 增强 → 上屏
             long tProcess = SystemClock.elapsedRealtime();
-            mTieTextureEnhancer.process(mOesTextureId, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, mStMatrix);
+            int processResult = enhancer.process(mOesTextureId, mStMatrix);
+            if (processResult == -1) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
+                applyCenteredViewport();
+                mOesBlit.blitToCurrentFramebuffer(mOesTextureId, mStMatrix);
+            }
             mTimingMeter.recordMs(SystemClock.elapsedRealtime() - tProcess);
         } else {
             // 关闭直通：OES → RGBA8 → 屏幕（不经过 SDK）
@@ -352,9 +390,9 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
     // 状态栏 & 布局
     // ============================================================
 
-    /** 当前是否可增强（InitResult 已设置且路径非 NONE）。 */
+    /** 当前是否可增强，只由初始化结果码决定；useNpu 不参与业务门控。 */
     private boolean canEnhance() {
-        return mInitResult != null && mInitResult.path != TieTextureEnhancer.Path.NONE;
+        return mInitResult != null && mInitResult.code == TieTextureEnhancer.InitResult.CODE_OK;
     }
 
     /** 刷新 tvStatus2（静态信息）。init 完成（成功/失败）时调用一次。 */
@@ -365,72 +403,49 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
 
     /** tvStatus2：静态信息。init 失败/降级时优先显示原因。 */
     private String buildStaticText() {
-        if (mInitResult != null && mInitResult.path == TieTextureEnhancer.Path.NONE) {
+        if (mInitResult != null && !canEnhance()) {
             return "OES | init 失败";
         }
-        if (mInitResult != null && mInitResult.path == TieTextureEnhancer.Path.SHADER) {
+        if (canEnhance() && !mInitResult.useNpu) {
             return "OES | 使用 SHADER";
         }
         return String.format(Locale.getDefault(),
                 "OES→RTS | video=%dx%d | view=%dx%d | ready=%s",
                 mVideoWidth, mVideoHeight, mViewWidth, mViewHeight,
-                mInitResult != null ? "yes" : "init中");
+                canEnhance() ? "yes" : "init中");
     }
 
-    /** tvStatus1：动态性能指标（fps + SDK 耗时 + 路径，四舍五入到整数）。 */
+    /** tvStatus1：动态性能指标（fps + SDK 耗时 + init 首选路径，四舍五入到整数）。 */
     private String buildPerfText() {
-        long fps = mTimingMeter.getFpsRounded();
-        long avg = mTimingMeter.getAvgMsRounded();
-        String fpsStr = fps < 0 ? "—" : String.valueOf(fps);
-        String timing = avg < 0 ? "—" : avg + "ms";
-        String pathStr = canEnhance() ? mInitResult.path.name() : "NONE";
-        return "fps=" + fpsStr + " | 耗时=" + timing + " | 路径=" + pathStr;
+        String pathStr = mInitResult != null && canEnhance()
+                ? (mInitResult.useNpu ? "NPU" : "SHADER") : "NONE";
+        return mTimingMeter.formatPerfText(pathStr);
     }
 
     private void adjustGlSurfaceSize(int videoWidth, int videoHeight) {
-        int viewWidth = mGlSurfaceView.getWidth();
-        int viewHeight = mGlSurfaceView.getHeight();
-        if (viewWidth == 0 || viewHeight == 0 || videoWidth == 0 || videoHeight == 0) {
-            return;
-        }
-        float videoRatio = (float) videoWidth / videoHeight;
-        float viewRatio = (float) viewWidth / viewHeight;
-        if (viewRatio > videoRatio) {
-            mGlSurfaceView.getLayoutParams().width = (int) (viewHeight * videoRatio);
-            mGlSurfaceView.getLayoutParams().height = viewHeight;
-        } else {
-            mGlSurfaceView.getLayoutParams().width = viewWidth;
-            mGlSurfaceView.getLayoutParams().height = (int) (viewWidth / videoRatio);
-        }
-        mGlSurfaceView.requestLayout();
+        AspectFit.layoutToView(mGlSurfaceView, videoWidth, videoHeight);
     }
 
     /** 在 GL 线程按视频纵横比设置居中视口，确保合成不拉伸。 */
     private void applyCenteredViewport() {
-        if (mVideoWidth <= 0 || mVideoHeight <= 0 || mViewWidth <= 0 || mViewHeight <= 0) return;
-        float videoRatio = (float) mVideoWidth / mVideoHeight;
-        float viewRatio = (float) mViewWidth / mViewHeight;
-        int drawW, drawH;
-        if (viewRatio > videoRatio) {
-            drawH = mViewHeight;
-            drawW = (int) (mViewHeight * videoRatio);
-        } else {
-            drawW = mViewWidth;
-            drawH = (int) (mViewWidth / videoRatio);
-        }
-        int drawX = (mViewWidth - drawW) / 2;
-        int drawY = (mViewHeight - drawH) / 2;
-        GLES20.glViewport(drawX, drawY, drawW, drawH);
+        AspectFit.applyCenteredViewport(mVideoWidth, mVideoHeight, mViewWidth, mViewHeight);
     }
 
-    private void releaseGlResources() {
-        if (mTieTextureEnhancer != null) {
-            mTieTextureEnhancer.release();
-            mTieTextureEnhancer = null;
+    /** 仅在 GL 线程调用；EGL 重建和最终清理共用，先断开结果与实例的关联。 */
+    private void releaseEnhancerOnGl() {
+        mInitResult = null;
+        TieTextureEnhancer enhancer = mTieTextureEnhancer;
+        mTieTextureEnhancer = null;
+        if (enhancer != null) {
+            enhancer.release();
         }
-        if (mOesBlit != null) {
-            mOesBlit.release();
-            mOesBlit = null;
+    }
+
+    /** 仅在 GL 线程调用：释放上一轮解码链路资源（EGL context 重建时必须先释放再重建）。 */
+    private void releaseVideoResourcesOnGl() {
+        if (mDecoder != null) {
+            mDecoder.release();
+            mDecoder = null;
         }
         if (mSurfaceTexture != null) {
             mSurfaceTexture.release();
@@ -444,5 +459,14 @@ public class TextureOesActivity extends AppCompatActivity implements GLSurfaceVi
             GLES20.glDeleteTextures(1, new int[]{mOesTextureId}, 0);
             mOesTextureId = -1;
         }
+    }
+
+    private void releaseGlResources() {
+        releaseEnhancerOnGl();
+        if (mOesBlit != null) {
+            mOesBlit.release();
+            mOesBlit = null;
+        }
+        releaseVideoResourcesOnGl();
     }
 }

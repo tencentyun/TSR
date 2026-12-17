@@ -8,6 +8,8 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
     repositories {
+        // TsrSdk 制品库（CNB），com.tencent.tcr:tsrsdk:1.4.0 起不再发布到 Maven Central
+        maven { url = uri("https://maven.cnb.cool/tencent/cloud/CloudRendering/tsrsdk-android/-/packages/") }
         mavenLocal()
         google()
         mavenCentral()
@@ -16,8 +18,8 @@ dependencyResolutionManagement {
         libs {
             version('versionName', '2.0.0')
             version('versionCode', '2')
-            version('compileSdk', '35')
-            version('minSdk', '26')
+            version('compileSdk', '34')
+            version('minSdk', '23')
             version('targetSdk', '35')
         }
     }
