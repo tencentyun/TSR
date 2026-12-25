@@ -30,7 +30,7 @@ iOS/
 ### 环境要求
 
 - macOS 15+ / Xcode 26+
-- iOS 12.0+ 真机（模拟器不支持）
+- iOS 17.6+ 真机（模拟器不支持）
 - [Git LFS](https://git-lfs.com/)（用于拉取 Framework 和模型文件）
 
 ### 编译运行
