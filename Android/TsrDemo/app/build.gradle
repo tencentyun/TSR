@@ -54,7 +54,7 @@ android {
 }
 
 dependencies {
-    implementation "com.tencent.tcr:tsrsdk:1.5.1"
+    implementation "com.tencent.tcr:tsrsdk:1.6.1"
 
     implementation 'androidx.appcompat:appcompat:1.7.1'
     // material 1.14.0 会传递 androidx.core:1.16.0（minCompileSdk=35），与 SDK 的 compileSdk 34 不一致，故固定 1.13.0
